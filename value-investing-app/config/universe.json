@@ -1,0 +1,21 @@
+[
+  {"symbol": "RELIANCE", "name": "Reliance Industries", "sector": "Refineries", "peer_group": "reliance"},
+  {"symbol": "TCS", "name": "Tata Consultancy Services", "sector": "IT - Software", "peer_group": "information-technology"},
+  {"symbol": "HDFCBANK", "name": "HDFC Bank", "sector": "Banking"},
+  {"symbol": "ICICIBANK", "name": "ICICI Bank", "sector": "Banking"},
+  {"symbol": "INFY", "name": "Infosys", "sector": "IT - Software", "peer_group": "information-technology"},
+  {"symbol": "LT", "name": "Larsen & Toubro", "sector": "Infrastructure"},
+  {"symbol": "SUNPHARMA", "name": "Sun Pharmaceutical Industries", "sector": "Pharmaceuticals"},
+  {"symbol": "ITC", "name": "ITC", "sector": "FMCG"},
+  {"symbol": "MARUTI", "name": "Maruti Suzuki India", "sector": "Automobiles"},
+  {"symbol": "TATAMOTORS", "name": "Tata Motors", "sector": "Automobiles"},
+  {"symbol": "IOC", "name": "Indian Oil Corporation", "sector": "Refineries", "peer_group": "reliance"},
+  {"symbol": "BPCL", "name": "Bharat Petroleum Corporation", "sector": "Refineries", "peer_group": "reliance"},
+  {"symbol": "BHARTIARTL", "name": "Bharti Airtel", "sector": "Telecommunications", "peer_group": "reliance"}, 
+  {"symbol": "HCLTECH", "name": "HCL Technologies", "sector": "IT - Software", "peer_group": "information-technology"},
+  {"symbol": "WIPRO", "name": "Wipro", "sector": "IT - Software", "peer_group": "information-technology"},
+  {"symbol": "BAJAJFINSV", "name": "Bajaj Finserv", "sector": "Finance - Investment", "peer_group": "financial-services"},
+  {"symbol": "ABCAPITAL", "name": "Aditya Birla Capital", "sector": "Finance - Investment", "peer_group": "financial-services"},
+  {"symbol": "CHOLAHLDNG", "name": "Cholamandalam Financial Holdings", "sector": "Finance - Investment", "peer_group": "financial-services"},
+  {"symbol": "JIOFIN", "name": "Jio Financial Services", "sector": "Finance - Investment", "peer_group": "financial-services"}
+]

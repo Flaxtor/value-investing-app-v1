@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#09111f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="AIVA">
+  <meta name="description" content="Access your AIVA value-investing research desktop from your phone.">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="mobile.css">
+  <title>AIVA Mobile</title>
+</head>
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="AIVA Mobile home">
+        <span class="brand-mark" aria-hidden="true">A</span>
+        <span><strong>AIVA</strong><small>VALUE RESEARCH</small></span>
+      </a>
+      <button id="install-button" class="install-button" type="button" hidden>Install</button>
+    </header>
+
+    <section class="intro" aria-labelledby="page-title">
+      <p class="eyebrow">YOUR RESEARCH DESKTOP, ON THE GO</p>
+      <h1 id="page-title">Continue where you left off.</h1>
+      <p class="subheading">Connect to your AIVA desktop to use its existing company research, charts, scores, filings, and data tools.</p>
+    </section>
+
+    <section class="connect-card" aria-label="Connect to AIVA desktop">
+      <div class="connection-heading">
+        <span class="status-dot" aria-hidden="true"></span>
+        <div><h2>AIVA desktop</h2><p id="connection-origin">Using this server</p></div>
+      </div>
+      <button id="connect-button" class="connect-button" type="button">Open AIVA</button>
+      <p class="privacy-note">Your AIVA data stays on the server you connect to. Use a trusted, HTTPS-protected connection when accessing AIVA over a network.</p>
+    </section>
+
+    <section class="help-card" aria-label="Mobile controls">
+      <h2>Designed for your phone</h2>
+      <ul>
+        <li>Use touch to tap, scroll, and pan around the desktop app.</li>
+        <li>Use the controls below to enter fullscreen or reopen the session.</li>
+        <li>For a home-screen app, use <strong>Install</strong> in Android Chrome, or <strong>Share → Add to Home Screen</strong> on iPhone.</li>
+      </ul>
+      <p class="disclaimer">Educational research only. Not investment advice. Demo data is synthetic and not NSE market data.</p>
+    </section>
+
+    <section id="session" class="session" aria-label="AIVA desktop session" hidden>
+      <div class="session-toolbar">
+        <button id="fullscreen-button" type="button" aria-label="Enter fullscreen">Fullscreen</button>
+        <button id="reload-button" type="button">Reconnect</button>
+        <a id="open-window" href="../vnc.html?autoconnect=1&amp;resize=scale" target="_blank" rel="noopener">Open in new tab</a>
+      </div>
+      <iframe id="desktop-frame" title="AIVA desktop session" allow="fullscreen; clipboard-read; clipboard-write" src="about:blank"></iframe>
+    </section>
+
+    <footer> AIVA · Educational research only </footer>
+  </main>
+  <script src="mobile.js" defer></script>
+</body>
+</html>

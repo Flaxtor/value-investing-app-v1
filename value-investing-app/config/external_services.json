@@ -1,0 +1,40 @@
+{
+  "mcp": {
+    "servers": {
+      "nse-bhavcopy": {
+        "url": "https://mcp.nseindia.in/bhavcopy/cm/mcp"
+      },
+      "cm-market": {
+        "url": "https://mcp.nseindia.in/cmmkt/mcp"
+      },
+      "screener": {
+        "url": "https://mcp.stockscans.in/mcp",
+        "oauth_scope": "stockscans:read"
+      },
+      "tickertape": {
+        "url": "https://mcp.tickertape.in/mcp",
+        "oauth_scope": "market_data"
+      }
+    },
+    "request_timeout_seconds": 30,
+    "sse_read_timeout_seconds": 60
+  },
+  "nse_filings": {
+    "api": {
+      "financial_results": "https://www.nseindia.com/api/corporates-financial-results",
+      "integrated_results": "https://www.nseindia.com/api/integrated-filing-results",
+      "shareholding": "https://www.nseindia.com/api/corporate-share-holdings-master",
+      "corporate_actions": "https://www.nseindia.com/api/corporates-corporateActions",
+      "corporate_announcements": "https://www.nseindia.com/api/corporate-announcements"
+    },
+    "pages": {
+      "financial_results": "https://www.nseindia.com/companies-listing/corporate-filings-financial-results",
+      "shareholding": "https://www.nseindia.com/companies-listing/corporate-filings-shareholding-pattern",
+      "corporate_actions": "https://www.nseindia.com/companies-listing/corporate-actions",
+      "corporate_announcements": "https://www.nseindia.com/companies-listing/corporate-filings-announcements"
+    },
+    "archive_origin": "https://nsearchives.nseindia.in",
+    "request_timeout_seconds": 20,
+    "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+  }
+}

@@ -1,0 +1,25 @@
+plugins {
+	id 'com.android.application'
+}
+
+android {
+	namespace 'com.aiva.mobile'
+	compileSdk 37
+
+	defaultConfig {
+		applicationId 'com.aiva.mobile'
+		minSdk 26
+		targetSdk 34
+		versionCode 3
+		versionName '1.2.0'
+	}
+
+	compileOptions {
+		sourceCompatibility JavaVersion.VERSION_11
+		targetCompatibility JavaVersion.VERSION_11
+	}
+}
+
+dependencies {
+	implementation 'org.jsoup:jsoup:1.21.1'
+}
