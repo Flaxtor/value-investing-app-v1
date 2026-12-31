@@ -4,8 +4,10 @@ AIVA is an educational, offline-capable value-research desktop application. It
 is a Python 3.11+ PySide6 application. Docker runs the desktop in a virtual
 display and provides a local noVNC viewer at
 `http://localhost:6080/vnc.html?autoconnect=1&resize=scale`. No public service
-or application backend is used. The current version uses deterministic,
-explainable evidence scores and does not connect to an AI/LLM API.
+or application backend is used. Research scores are deterministic and explainable.
+The optional desktop AI research chat supports Google Gemini, local Ollama, and
+OpenAI-compatible providers. Remote providers require explicit data-sharing consent;
+API keys and chat transcripts are not saved by AIVA.
 
 ## Run in Docker
 
@@ -34,20 +36,21 @@ needed to refresh market data and financial statements. It includes Yahoo Financ
 NSE-symbol quotes and up to five years of daily price history, Screener-reported
 annual financial statements and top ratios, `Key ratios`, `Principle scores`,
 and `Statements` views, CSV import/export, price chart, technical indicators,
-and the explainable price-only Momentum score. Cached/imported data and analysis
-remain available offline; provider refresh failures are shown and do not replace
-the last cached data. Scores are educational, based on the inputs available in
+and the explainable price-only Momentum score. The Android app also supports a
+searchable watchlist of up to five stocks, per-stock price alerts, portfolio
+holdings, PDF research exports, and opt-in Gemini/Ollama research chat. Cached/imported
+data and analysis remain available offline; provider refresh failures are shown
+and do not replace the last cached data. Scores are educational, based on the inputs available in
 the mobile data sources, and are not full desktop parity. Desktop-only OAuth,
 MCP integrations, Tickertape peers, announcements, custom date ranges, and JSON
-summary export remain unavailable in the Android app. The desktop app and its
-functionality are unchanged. APKs cannot be installed on iPhones; a standalone
-iOS app is not included.
+summary export remain unavailable in the Android app. APKs cannot be installed
+on iPhones; a standalone iOS app is not included.
 
 Build a personal-install APK on Windows with Android Studio's installed Android
 SDK and Java runtime:
 
 ```powershell
-cd C:\Users\HP\Desktop\AI_Project\value-investing-app\value-investing-app\mobile-android
+cd C:\Users\HP\Desktop\AI_Project\Sujay\value-investing-app-v1.1\value-investing-app\mobile-android
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio1\jbr"
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 .\gradlew.bat assembleDebug
@@ -55,7 +58,7 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 
 The APK is at
 `mobile-android/app/build/outputs/apk/debug/app-debug.apk`. To update an earlier
-installation, install this APK over the existing app; version 1.2 uses the same
+installation, install this APK over the existing app; version 1.3.3 uses the same
 application ID and retains on-device data when Android accepts the signing key.
 The updated screen says **Refresh market data** and includes **Financial research**
 buttons. If your app still says **Refresh NSE** or has no financial-research
@@ -83,6 +86,11 @@ directly to the public internet.
 - Ten configured NSE symbols, sector labels, cached OHLCV history, price chart,
   SMA50/SMA200, RSI14, MACD, volume ratio, OBV change, ATR14, volatility,
   drawdown, 52-week range and beta when benchmark bars are available.
+- Desktop saved-data access: use **View / manage watchlist** to see saved stocks
+  and edit selections; **View / manage portfolios** to list existing portfolios,
+  view their holdings and current cached value/P&L, or add/update a holding; and
+  **View / manage alerts** to list saved alerts and delete or add one. These views
+  show locally persisted entries rather than opening directly into an add-new flow.
 - A price-only Momentum evidence score. Its available factor weights are
   displayed as 65% of the full Momentum profile.
 - Optional quarterly and annual financial-result XBRL, shareholding-pattern
@@ -121,6 +129,25 @@ directly to the public internet.
   five-year ranges are not available in MVP-A.
 - CSV import (`Date, Open, High, Low, Close, Volume`; optionally `Symbol`) and
   CSV plus JSON-summary export.
+- Research PDF export with all configured key ratios (latest and previous annual
+  periods), the latest NSE announcements loaded in the session, cached dividend
+  corporate actions, technical analysis, and complete cached OHLCV history. The
+  report also writes a companion CSV beside the PDF.
+- Optional AI research chat using Google Gemini, local Ollama, or an
+  OpenAI-compatible endpoint. It shares the selected company's cached quote, key
+  ratios, loaded Tickertape statements and metrics, latest announcements, and recent
+  price rows with the user's question. The assistant uses available cached data;
+  use **Refresh NSE filings** or connect Tickertape if the required figures are missing.
+  Remote providers require explicit consent; local Ollama prompts stay on-device
+  only when Ollama is truly local. Remote connections require HTTPS, and Ollama
+  allows unencrypted HTTP only to localhost. API keys and chat transcripts are not
+  saved by AIVA. Gemini free-tier eligibility and limits depend on Google's current
+  terms. For Ollama, install it on the computer running AIVA, start the Ollama
+  service, and run `ollama pull llama3.2` in PowerShell; then use model `llama3.2`
+  and endpoint `http://localhost:11434/api/chat`. A 404 that says the model is
+  missing means the configured model must be pulled or changed to a name from
+  `ollama list`. In Android, `localhost` means the phone itself; to use Ollama
+  on another device, configure its HTTPS endpoint.
 - The confirmed NSE Streamable HTTP MCP endpoints for `nse-bhavcopy` and
   `cm-market`, with runtime `tools/list` discovery and local catalogue storage.
 - NSE history calls the discovered `get_corporate_actions` tool before
@@ -214,8 +241,13 @@ session with a browser and loopback access; it may not work in a headless Docker
 container. Provider tool catalogues are stored locally. Tickertape stock data is
 mapped using the verified SID-resolve, overview, financial-ratio, and optional
 historical-chart schemas; per-symbol failures do not discard successful quote
-results. Tickertape data itself is kept in memory for the active session. The app
-does not use an AI/LLM API.
+results. Tickertape data itself is kept in memory for the active session. The
+optional desktop AI chat uses `AIVA_AI_API_KEY` when set, otherwise it prompts for
+a key without saving it. `AIVA_AI_API_URL` and `AIVA_AI_MODEL` can override the
+OpenAI-compatible endpoint and model (defaults: OpenAI chat completions and
+`gpt-4o-mini`). AI questions and the selected company's local research context
+are sent to that provider only after explicit confirmation; review the provider's
+privacy and billing terms. No provider API key is configured by default.
 
 
 Fundamental filing requests use NSE's public `corporates-financial-results`,
@@ -256,7 +288,8 @@ In Docker, SQLite is mounted at `./data/research.sqlite3`.
 This is the PRD's MVP-A technical scope, not the full seven-principle product.
 Tickertape statements are shown as provider-reported values and are not yet merged
 into AIVA's NSE filing-based scoring or ratio calculations. Detailed ownership
-analysis, news, calls, policy, moat, governance and AI/LLM features are deferred.
+analysis, curated news, calls, policy, moat, governance, and advanced AI features
+are deferred; AI chat is optional and its generated output is not verified advice.
 The ratio comparison is limited to the latest two annual filing snapshots available
 from NSE. NSE history failures are reported with the underlying MCP transport
 cause; when Tickertape is connected, close-only history is attempted as a

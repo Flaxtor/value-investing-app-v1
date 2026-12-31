@@ -1,6 +1,7 @@
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -32,6 +33,7 @@ from app.tickertape import (
 )
 from app.ui import (
     HistoryWorker,
+    MainWindow,
     TickertapeHistoryWorker,
     TickertapePeerWorker,
     _format_market_cap,
@@ -44,6 +46,81 @@ from app.ui import (
     market_cap_data_limitation,
     one_year_performance,
 )
+
+
+def test_portfolio_view_renders_saved_holdings_and_values(monkeypatch) -> None:
+    class FakeStore:
+        def load_holdings(self, portfolio_id):
+            assert portfolio_id == 12
+            return [
+                {"symbol": "TCS", "quantity": 2.0, "average_cost": 3000.0},
+                {"symbol": "INFY", "quantity": 1.0, "average_cost": 1500.0},
+            ]
+
+        def load_live_quote(self, symbol):
+            if symbol == "TCS":
+                return "now", {"stock": {"lastTradedPrice": 3500.0}}
+            return None
+
+        def load_bars(self, _symbol):
+            return pd.DataFrame(), None
+
+    captured = {}
+    monkeypatch.setattr(
+        "app.ui.QMessageBox.information",
+        lambda _parent, title, message: captured.update(title=title, message=message),
+    )
+    window = SimpleNamespace(store=FakeStore())
+
+    MainWindow._show_portfolio_summary(window, {"id": 12, "name": "Long term"})
+
+    assert "TCS: 2.0000 units" in captured["message"]
+    assert "value ₹7,000.00" in captured["message"]
+    assert "INFY: 1.0000 units" in captured["message"]
+    assert "current value unavailable" in captured["message"]
+    assert "Known unrealized P/L: ₹1,000.00" in captured["message"]
+
+
+def test_ai_context_includes_cached_nse_ratios_and_tickertape_statements() -> None:
+    class FakeStore:
+        def load_bars(self, _symbol):
+            return pd.DataFrame(), None
+
+        def load_fundamentals(self, _symbol):
+            return "2026-12-30", {
+                "financials": [{
+                    "period_kind": "annual", "period_days": 365, "period_end": "2026-03-31",
+                    "assets": 1000, "equity": 500, "total_debt": 100,
+                    "current_assets": 400, "current_liabilities": 200,
+                    "inventories": 100, "revenue": 800, "net_profit": 80,
+                    "gross_profit": 240, "fixed_assets": 300,
+                }],
+            }
+
+        def load_live_quote(self, _symbol):
+            return None
+
+    window = SimpleNamespace(
+        company_by_symbol={"TCS": {"name": "Tata Consultancy Services", "sector": "IT"}},
+        store=FakeStore(),
+        tickertape_data={"TCS": {"price": 3500.0, "pe": 25.0, "roce": 45.0}},
+        tickertape_financial_statements={"TCS": {
+            "income_annual": {"data": [
+                {"period": "FY2026", "revenue": 9000, "netProfit": 500},
+            ]},
+        }},
+        company_events={},
+        fundamentals_errors={},
+        _format=MainWindow._format,
+    )
+
+    context = MainWindow._ai_research_context(window, "TCS")
+
+    assert "Selected company: TCS — Tata Consultancy Services" in context
+    assert "Current ratio: 2.00x" in context
+    assert "Tickertape P/E: 25.00x" in context
+    assert "income_annual · revenue: FY2026: 9,000" in context
+    assert "do not claim no company data was provided" in context
 
 
 def quarterly_fundamentals(count: int = 16) -> dict:

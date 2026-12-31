@@ -12,8 +12,16 @@ from .storage import Store
 from .ui import MainWindow
 
 
-ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.environ.get("APP_DATA_DIR", str(ROOT / "data")))
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+ROOT = BUNDLE_ROOT
+DATA_DIR = Path(
+    os.environ.get(
+        "APP_DATA_DIR",
+        str(Path(sys.executable).resolve().parent / "data")
+        if getattr(sys, "frozen", False)
+        else str(ROOT / "data"),
+    )
+)
 
 
 def main() -> int:

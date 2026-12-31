@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import html
 import json
+import os
 from math import isfinite
 from pathlib import Path
 
 import pandas as pd
 from PySide6.QtCore import QDate, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QTextDocument
+from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
     QComboBox,
     QCompleter,
@@ -16,6 +19,9 @@ from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
     QGridLayout,
+    QInputDialog,
+    QLineEdit,
+    QPlainTextEdit,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -32,6 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .ai_research import complete_research_chat
 from .engine import (
     KEY_FINANCIAL_RATIOS,
     MISSING_PRINCIPLE_DATA,
@@ -332,6 +339,120 @@ RATING_GUIDANCE = {
         "evidence are not inferred when unavailable."
     ),
 }
+
+
+class AIChatWorker(QThread):
+    complete = Signal(str, str)
+
+    def __init__(
+        self,
+        provider: str,
+        api_key: str,
+        endpoint: str,
+        model: str,
+        messages: list[dict[str, str]],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.provider = provider
+        self.api_key = api_key
+        self.endpoint = endpoint
+        self.model = model
+        self.messages = messages
+
+    def run(self) -> None:
+        try:
+            answer = complete_research_chat(
+                self.provider, self.api_key, self.endpoint, self.model, self.messages
+            )
+            self.complete.emit(answer, "")
+        except Exception as error:
+            self.complete.emit("", f"{type(error).__name__}: {error}")
+
+
+class AIChatDialog(QDialog):
+    def __init__(
+        self, parent, provider: str, api_key: str, endpoint: str, model: str, context: str
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("AI research chat")
+        self.resize(720, 560)
+        self.provider = provider
+        self.api_key = api_key
+        self.endpoint = endpoint
+        self.model = model
+        self.context = context
+        self.messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are an educational stock-research assistant. Use only the supplied "
+                    "research context and clearly say when information is missing. Do not give "
+                    "personalized investment advice, guarantees, or buy/sell instructions. "
+                    "Distinguish reported facts from interpretation.\n\nResearch context:\n" + context
+                ),
+            }
+        ]
+        self.worker: AIChatWorker | None = None
+        self.request_pending = False
+        layout = QVBoxLayout(self)
+        self.transcript = QPlainTextEdit()
+        self.transcript.setReadOnly(True)
+        self.transcript.setPlaceholderText("Ask a question about the selected company's cached research.")
+        layout.addWidget(self.transcript, 1)
+        self.status = QLabel(f"Provider: {provider} · Model: {model} · {endpoint}")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        row = QHBoxLayout()
+        self.question = QLineEdit()
+        self.question.setPlaceholderText("Ask a research question…")
+        self.send_button = QPushButton("Send")
+        row.addWidget(self.question, 1)
+        row.addWidget(self.send_button)
+        layout.addLayout(row)
+        self.send_button.clicked.connect(self.send_question)
+        self.question.returnPressed.connect(self.send_question)
+
+    def send_question(self) -> None:
+        question = self.question.text().strip()
+        if not question or self.request_pending:
+            return
+        self.request_pending = True
+        self.question.clear()
+        self.messages.append({"role": "user", "content": question})
+        self.transcript.appendPlainText(f"You: {question}\n")
+        self.status.setText("Waiting for AI provider…")
+        self.send_button.setEnabled(False)
+        parent_window = self.parent()
+        self.worker = AIChatWorker(
+            self.provider,
+            self.api_key,
+            self.endpoint,
+            self.model,
+            list(self.messages),
+            parent_window,
+        )
+        parent_window.ai_chat_workers.append(self.worker)
+        self.worker.complete.connect(self.response_received)
+        self.worker.finished.connect(
+            lambda current_worker=self.worker, window=parent_window:
+            window._ai_chat_worker_finished(current_worker)
+        )
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.worker.start()
+
+    def response_received(self, answer: str, error: str) -> None:
+        self.request_pending = False
+        self.send_button.setEnabled(True)
+        if error:
+            self.transcript.appendPlainText(f"Request failed: {error}\n")
+            self.status.setText("AI request failed. Check the key, model, provider endpoint, and network.")
+            if self.messages and self.messages[-1]["role"] == "user":
+                self.messages.pop()
+            return
+        self.messages.append({"role": "assistant", "content": answer})
+        self.transcript.appendPlainText(f"AI: {answer}\n")
+        self.status.setText("Response received. AI output may be incomplete or incorrect; verify facts against source data.")
 
 
 class DiscoveryWorker(QThread):
@@ -789,6 +910,9 @@ class MainWindow(QMainWindow):
         self.current_principle_scores: dict[str, dict[str, object]] = {}
         self._last_search_query = ""
         self._updating_range = False
+        self.ai_api_key = os.environ.get("AIVA_AI_API_KEY", "")
+        self.ai_data_sharing_confirmed: set[str] = set()
+        self.ai_chat_workers: list[AIChatWorker] = []
         self.setWindowTitle("AIVA — AI for Value Investing | NSE research")
         self.resize(1400, 940)
         self.setMinimumSize(1024, 720)
@@ -903,19 +1027,25 @@ class MainWindow(QMainWindow):
         self.fetch_button.setEnabled(False)
         self.quote_button = QPushButton("Refresh NSE quote")
         self.quote_button.setEnabled(False)
-        self.discover_button = QPushButton("Rediscover MCP tools")
-        self.import_button = QPushButton("Import OHLCV CSV")
         self.export_button = QPushButton("Export analysis CSV")
+        self.export_pdf_button = QPushButton("Export research PDF")
+        self.watchlist_button = QPushButton("View / manage watchlist")
+        self.alert_button = QPushButton("View / manage alerts")
+        self.portfolio_button = QPushButton("View / manage portfolios")
+        self.ai_chat_button = QPushButton("AI research chat")
         self.refresh_fundamentals_button = QPushButton("Refresh NSE filings")
         self.ratio_button = QPushButton("Key ratios")
         self.ratio_button.setToolTip("Open the annual financial-ratio comparison window.")
         action_buttons = (
             self.fetch_button,
             self.quote_button,
-            self.discover_button,
             self.refresh_fundamentals_button,
-            self.import_button,
             self.export_button,
+            self.export_pdf_button,
+            self.watchlist_button,
+            self.alert_button,
+            self.portfolio_button,
+            self.ai_chat_button,
             self.ratio_button,
         )
         for index, button in enumerate(action_buttons):
@@ -928,14 +1058,13 @@ class MainWindow(QMainWindow):
         provider_title = QLabel("Research sources")
         provider_title.setObjectName("eyebrow")
         provider_row.addWidget(provider_title)
-        self.screener_connect_button = QPushButton("Connect Screener")
         self.tickertape_connect_button = QPushButton("Connect Tickertape")
-        self.screener_connect_button.setMinimumHeight(36)
+        self.discover_button = QPushButton("Rediscover MCP tools")
         self.tickertape_connect_button.setMinimumHeight(36)
-        self.screener_connect_button.setEnabled("screener" in self.oauth_clients)
+        self.discover_button.setMinimumHeight(36)
         self.tickertape_connect_button.setEnabled("tickertape" in self.oauth_clients)
-        provider_row.addWidget(self.screener_connect_button)
         provider_row.addWidget(self.tickertape_connect_button)
+        provider_row.addWidget(self.discover_button)
         self.provider_status = QLabel(
             "Optional sources; authorize read-only access to discover their tools."
         )
@@ -1234,20 +1363,21 @@ class MainWindow(QMainWindow):
         self.range_picker.currentIndexChanged.connect(self._range_preset_changed)
         self.start_date.dateChanged.connect(self._custom_range_changed)
         self.end_date.dateChanged.connect(self._custom_range_changed)
-        self.import_button.clicked.connect(self.import_csv)
         self.export_button.clicked.connect(self.export_csv)
         self.fetch_button.clicked.connect(self.fetch_selected_history)
         self.quote_button.clicked.connect(self.fetch_selected_quote)
         self.discover_button.clicked.connect(self.start_discovery)
-        self.screener_connect_button.clicked.connect(
-            lambda: self.connect_research_provider("screener")
-        )
         self.tickertape_connect_button.clicked.connect(
             lambda: self.connect_research_provider("tickertape")
         )
         self.ratio_button.setText("Financials & ratios")
         self.ratio_button.setToolTip("Open Tickertape financial statements and annual NSE ratio comparison.")
         self.ratio_button.clicked.connect(self._show_key_ratios)
+        self.watchlist_button.clicked.connect(self.manage_watchlist)
+        self.alert_button.clicked.connect(self.manage_stock_alert)
+        self.portfolio_button.clicked.connect(self.manage_portfolio)
+        self.export_pdf_button.clicked.connect(self.export_research_pdf)
+        self.ai_chat_button.clicked.connect(self.open_ai_research_chat)
         self.refresh_fundamentals_button.clicked.connect(
             lambda: self._fetch_fundamentals(self.current_symbol, force=True)
         )
@@ -1447,6 +1577,7 @@ class MainWindow(QMainWindow):
 
     def refresh(self, *_args) -> None:
         symbol = self._selected_symbol()
+        self._evaluate_stock_alerts(symbol)
         company = self.company_by_symbol[symbol]
         cached_fundamentals = self.store.load_fundamentals(symbol)
         fundamental_snapshot = cached_fundamentals[1] if cached_fundamentals else None
@@ -2417,6 +2548,714 @@ class MainWindow(QMainWindow):
             return "—"
         return f"{prefix}{float(value):,.{decimals}f}{suffix}"
 
+    def manage_watchlist(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Stocks watchlist · maximum 5")
+        dialog.resize(460, 560)
+        layout = QVBoxLayout(dialog)
+        search = QLineEdit()
+        search.setPlaceholderText("Type a company name or NSE symbol to find a stock")
+        layout.addWidget(search)
+        stock_list = QListWidget()
+        stock_list.setToolTip("Search by company name or ticker, then select up to five stocks.")
+        selected = set(self.store.load_watchlist())
+        saved_names = [
+            f'{self.company_by_symbol[symbol]["name"]} ({symbol})'
+            if symbol in self.company_by_symbol else symbol
+            for symbol in sorted(selected)
+        ]
+        saved_label = QLabel("Saved watchlist: " + (", ".join(saved_names) if saved_names else "No stocks saved yet."))
+        saved_label.setWordWrap(True)
+        layout.addWidget(saved_label)
+        for company in sorted(
+            self.company_by_symbol.values(), key=lambda item: item["name"].casefold()
+        ):
+            item = QListWidgetItem(f'{company["name"]}  ·  {company["symbol"]}')
+            item.setData(Qt.ItemDataRole.UserRole, company["symbol"])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked if company["symbol"] in selected else Qt.CheckState.Unchecked
+            )
+            stock_list.addItem(item)
+        layout.addWidget(stock_list, 1)
+        count_label = QLabel(f"{len(selected)} / 5 selected")
+        layout.addWidget(count_label)
+        buttons = QHBoxLayout()
+        save = QPushButton("Save watchlist")
+        cancel = QPushButton("Cancel")
+        buttons.addWidget(save)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+
+        def filter_stocks(query: str) -> None:
+            normalized = query.strip().casefold()
+            for index in range(stock_list.count()):
+                item = stock_list.item(index)
+                item.setHidden(normalized not in item.text().casefold())
+
+        def selection_changed(item: QListWidgetItem) -> None:
+            checked_symbols = [
+                stock_list.item(index).data(Qt.ItemDataRole.UserRole)
+                for index in range(stock_list.count())
+                if stock_list.item(index).checkState() == Qt.CheckState.Checked
+            ]
+            if len(checked_symbols) > 5:
+                item.setCheckState(Qt.CheckState.Unchecked)
+                QMessageBox.warning(dialog, "Watchlist limit", "Select no more than 5 stocks.")
+                checked_symbols = [
+                    stock_list.item(index).data(Qt.ItemDataRole.UserRole)
+                    for index in range(stock_list.count())
+                    if stock_list.item(index).checkState() == Qt.CheckState.Checked
+                ]
+            count_label.setText(f"{len(checked_symbols)} / 5 selected")
+
+        search.textChanged.connect(filter_stocks)
+        stock_list.itemChanged.connect(selection_changed)
+        save.clicked.connect(dialog.accept)
+        cancel.clicked.connect(dialog.reject)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        symbols = [
+            stock_list.item(index).data(Qt.ItemDataRole.UserRole)
+            for index in range(stock_list.count())
+            if stock_list.item(index).checkState() == Qt.CheckState.Checked
+        ]
+        self.store.set_watchlist(symbols)
+        QMessageBox.information(
+            self,
+            "Watchlist saved",
+            "Saved stocks: " + (", ".join(symbols) if symbols else "none") + ".",
+        )
+
+    def manage_stock_alert(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Saved stock alerts")
+        dialog.resize(520, 360)
+        layout = QVBoxLayout(dialog)
+        alert_list = QListWidget()
+        layout.addWidget(alert_list, 1)
+
+        def refresh_alert_list() -> None:
+            alert_list.clear()
+            for alert in self.store.load_alerts():
+                direction = str(alert["direction"]).capitalize()
+                state = "Triggered" if alert["last_triggered_at"] else "Active"
+                if not alert["enabled"]:
+                    state = "Disabled"
+                item = QListWidgetItem(
+                    f'{alert["symbol"]} · {direction} ₹{float(alert["threshold"]):,.2f} · {state}'
+                )
+                item.setData(Qt.ItemDataRole.UserRole, int(alert["id"]))
+                alert_list.addItem(item)
+            if alert_list.count() == 0:
+                alert_list.addItem("No saved alerts yet. Use Add alert to create one.")
+
+        refresh_alert_list()
+        actions = QHBoxLayout()
+        add_alert = QPushButton("Add alert")
+        delete_alert = QPushButton("Delete selected")
+        close_alerts = QPushButton("Close")
+        actions.addWidget(add_alert)
+        actions.addWidget(delete_alert)
+        actions.addWidget(close_alerts)
+        layout.addLayout(actions)
+
+        def add_and_refresh() -> None:
+            self.create_stock_alert()
+            refresh_alert_list()
+
+        def delete_selected_alert() -> None:
+            item = alert_list.currentItem()
+            alert_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+            if alert_id is None:
+                return
+            self.store.delete_alert(int(alert_id))
+            refresh_alert_list()
+
+        add_alert.clicked.connect(add_and_refresh)
+        delete_alert.clicked.connect(delete_selected_alert)
+        close_alerts.clicked.connect(dialog.accept)
+        dialog.exec()
+
+    def create_stock_alert(self) -> None:
+        stock_choices = [
+            f'{item["symbol"]}  ·  {item["name"]}'
+            for item in sorted(self.company_by_symbol.values(), key=lambda item: item["name"].casefold())
+        ]
+        current_choice = next(
+            (index for index, choice in enumerate(stock_choices) if choice.startswith(self._selected_symbol() + "  ·")),
+            0,
+        )
+        selected_stock, accepted = QInputDialog.getItem(
+            self,
+            "Stock-level alert",
+            "Choose a stock (or type its name/symbol):",
+            stock_choices,
+            current_choice,
+            True,
+        )
+        if not accepted:
+            return
+        symbol_text = selected_stock.split("·", 1)[0].strip().upper()
+        company = self.company_by_symbol.get(symbol_text)
+        if company is None:
+            matches = [
+                item for item in self.company_by_symbol.values()
+                if item["name"].casefold() == selected_stock.strip().casefold()
+            ]
+            company = matches[0] if len(matches) == 1 else None
+        if company is None:
+            QMessageBox.warning(self, "Unknown stock", "Choose a listed stock from the suggestions or type its exact company name/symbol.")
+            return
+        symbol = company["symbol"]
+        direction, accepted = QInputDialog.getItem(
+            self,
+            "Stock-level alert",
+            f"Alert for {symbol} when price is:",
+            ["Above", "Below"],
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        threshold, accepted = QInputDialog.getDouble(
+            self,
+            "Stock-level alert",
+            f"Target price in INR for {symbol}:",
+            0.01,
+            0.01,
+            1000000.0,
+            2,
+        )
+        if not accepted:
+            return
+        self.store.save_alert(symbol, direction.casefold(), threshold)
+        QMessageBox.information(
+            self,
+            "Alert created",
+            f"{symbol} will be marked when it moves {direction.lower()} ₹{threshold:,.2f}.",
+        )
+
+    def _evaluate_stock_alerts(self, symbol: str) -> None:
+        alerts = [alert for alert in self.store.load_alerts(symbol) if alert["enabled"]]
+        if not alerts:
+            return
+        price = None
+        quote_entry = self.store.load_live_quote(symbol)
+        if quote_entry:
+            quote_payload = quote_entry[1]
+            stock = quote_payload.get("stock", {})
+            price = stock.get("lastTradedPrice")
+        if price is None:
+            bars, _ = self.store.load_bars(symbol)
+            if not bars.empty:
+                price = float(bars.iloc[-1]["Close"])
+        if price is None:
+            return
+        triggered: list[str] = []
+        for alert in alerts:
+            threshold = float(alert["threshold"])
+            condition = price >= threshold if alert["direction"] == "above" else price <= threshold
+            if condition:
+                if not alert["last_triggered_at"]:
+                    triggered.append(
+                        f'{symbol}: ₹{price:,.2f} is {alert["direction"]} target ₹{threshold:,.2f}'
+                    )
+                self.store.trigger_alert(int(alert["id"]))
+        if triggered:
+            self.connection_status.setText("Stock alert triggered: " + "; ".join(triggered))
+
+    def manage_portfolio(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Saved portfolios")
+        dialog.resize(520, 380)
+        layout = QVBoxLayout(dialog)
+        portfolio_list = QListWidget()
+        layout.addWidget(portfolio_list, 1)
+
+        def refresh_portfolios(select_id: int | None = None) -> None:
+            portfolio_list.clear()
+            selected_row = -1
+            for portfolio in self.store.load_portfolios():
+                item = QListWidgetItem(portfolio["name"])
+                item.setData(Qt.ItemDataRole.UserRole, int(portfolio["id"]))
+                portfolio_list.addItem(item)
+                if int(portfolio["id"]) == select_id:
+                    selected_row = portfolio_list.count() - 1
+            if portfolio_list.count() == 0:
+                portfolio_list.addItem("No portfolios saved yet. Use Create portfolio to begin.")
+            if selected_row >= 0:
+                portfolio_list.setCurrentRow(selected_row)
+            elif portfolio_list.count() and portfolio_list.item(0).data(Qt.ItemDataRole.UserRole) is not None:
+                portfolio_list.setCurrentRow(0)
+
+        refresh_portfolios()
+        actions = QHBoxLayout()
+        view_portfolio = QPushButton("View holdings")
+        add_holding = QPushButton("Add / update holding")
+        create_portfolio = QPushButton("Create portfolio")
+        close_portfolios = QPushButton("Close")
+        for button in (view_portfolio, add_holding, create_portfolio, close_portfolios):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+
+        def selected_portfolio() -> dict | None:
+            item = portfolio_list.currentItem()
+            portfolio_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+            if portfolio_id is None:
+                return None
+            return next(
+                (portfolio for portfolio in self.store.load_portfolios()
+                 if int(portfolio["id"]) == int(portfolio_id)),
+                None,
+            )
+
+        def view_selected_portfolio() -> None:
+            portfolio = selected_portfolio()
+            if portfolio:
+                self._show_portfolio_summary(portfolio)
+
+        def add_to_selected_portfolio() -> None:
+            portfolio = selected_portfolio()
+            if portfolio:
+                self._add_portfolio_holding(portfolio)
+
+        def create_new_portfolio() -> None:
+            name, accepted = QInputDialog.getText(self, "New portfolio", "Portfolio name:")
+            if not accepted or not name.strip():
+                return
+            portfolio_id = self.store.create_portfolio(name.strip())
+            refresh_portfolios(portfolio_id)
+
+        view_portfolio.clicked.connect(view_selected_portfolio)
+        add_holding.clicked.connect(add_to_selected_portfolio)
+        create_portfolio.clicked.connect(create_new_portfolio)
+        close_portfolios.clicked.connect(dialog.accept)
+        portfolio_list.itemDoubleClicked.connect(lambda _item: view_selected_portfolio())
+        dialog.exec()
+
+    def _add_portfolio_holding(self, portfolio: dict) -> None:
+        name = str(portfolio["name"])
+        symbol, accepted = QInputDialog.getItem(
+            self,
+            name,
+            "Add or replace a holding:",
+            [company["symbol"] for company in self.company_by_symbol.values()],
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        quantity, accepted = QInputDialog.getDouble(
+            self, name, f"Quantity for {symbol}:", 1.0, 0.0001, 100000000.0, 4
+        )
+        if not accepted:
+            return
+        average_cost, accepted = QInputDialog.getDouble(
+            self, name, f"Average purchase price for {symbol}:", 0.01, 0.01, 1000000.0, 2
+        )
+        if not accepted:
+            return
+        self.store.save_holding(int(portfolio["id"]), symbol, quantity, average_cost)
+        self._show_portfolio_summary(portfolio)
+
+    def _show_portfolio_summary(self, portfolio: dict) -> None:
+        lines = []
+        total_cost = 0.0
+        total_value = 0.0
+        known_unrealized_pnl = 0.0
+        value_count = 0
+        holdings = self.store.load_holdings(int(portfolio["id"]))
+        for holding in holdings:
+            symbol = holding["symbol"]
+            quote_entry = self.store.load_live_quote(symbol)
+            price = None
+            if quote_entry:
+                price = _safe_ui_float(quote_entry[1].get("stock", {}).get("lastTradedPrice"))
+            if price is None:
+                bars, _ = self.store.load_bars(symbol)
+                if not bars.empty:
+                    price = _safe_ui_float(bars.iloc[-1]["Close"])
+            quantity = float(holding["quantity"])
+            cost = quantity * float(holding["average_cost"])
+            total_cost += cost
+            if price is not None:
+                market_value = quantity * price
+                total_value += market_value
+                known_unrealized_pnl += market_value - cost
+                value_count += 1
+                pnl = market_value - cost
+                lines.append(
+                    f'{symbol}: {quantity:.4f} units · average cost ₹{float(holding["average_cost"]):,.2f} '
+                    f'· value ₹{market_value:,.2f} · P/L ₹{pnl:,.2f}'
+                )
+            else:
+                lines.append(
+                    f'{symbol}: {quantity:.4f} units · average cost ₹{float(holding["average_cost"]):,.2f} '
+                    "· current value unavailable (no quote or cached price)"
+                )
+        if value_count:
+            lines.append(f"Known market value: ₹{total_value:,.2f}")
+            lines.append(f"Total cost basis: ₹{total_cost:,.2f}")
+            lines.append(f"Known unrealized P/L: ₹{known_unrealized_pnl:,.2f}")
+        QMessageBox.information(
+            self,
+            f'Portfolio: {portfolio["name"]}',
+            "\n".join(lines) if lines else "This portfolio has no holdings yet. Use Add / update holding to add stocks.",
+        )
+
+    def _ai_research_context(self, symbol: str) -> str:
+        company = self.company_by_symbol[symbol]
+        bars, source = self.store.load_bars(symbol)
+        fundamentals_entry = self.store.load_fundamentals(symbol)
+        fundamentals = fundamentals_entry[1] if fundamentals_entry else None
+        comparison = calculate_key_financial_ratios(fundamentals)
+        ratio_lines = []
+        for ratio in comparison["rows"]:
+            unit = "%" if ratio["unit"] == "percent" else "x"
+            current = self._format(ratio["current"], suffix=unit)
+            previous = self._format(ratio["previous"], suffix=unit)
+            ratio_lines.append(f"{ratio['name']}: {current} (previous: {previous})")
+
+        provider_metrics = self.tickertape_data.get(symbol, {})
+        provider_lines = [
+            f"Tickertape {name}: {self._format(provider_metrics.get(key), prefix='₹' if key in {'price', 'market_cap_crore'} else '', suffix=' crore' if key == 'market_cap_crore' else 'x' if key in {'pe', 'debt_equity'} else '%' if key == 'roce' else '')}"
+            for key, name in (
+                ("price", "latest price"),
+                ("market_cap_crore", "market cap"),
+                ("pe", "P/E"),
+                ("roce", "ROCE"),
+                ("debt_equity", "debt/equity"),
+            )
+            if provider_metrics.get(key) is not None
+        ]
+        statement_lines = []
+        statements = self.tickertape_financial_statements.get(symbol, {})
+        for statement_key, payload in statements.items():
+            periods, rows = parse_statement_table(payload)
+            if not rows:
+                continue
+            period_columns = periods[:5]
+            for label, values in rows[:50]:
+                selected_values = values[:len(period_columns)]
+                statement_lines.append(
+                    f"{statement_key} · {label}: "
+                    + "; ".join(
+                        f"{period}: {value}"
+                        for period, value in zip(period_columns, selected_values)
+                    )
+                )
+        events = self.company_events.get(symbol, [])
+        event_lines = [f"{event['date']}: {event['headline']}" for event in events[:5]]
+        recent_prices = "No cached OHLCV history."
+        if not bars.empty:
+            recent_prices = bars.tail(10).to_csv(index=False, float_format="%.4f")
+        quote_entry = self.store.load_live_quote(symbol)
+        latest_quote = "unavailable"
+        if quote_entry:
+            latest_quote = str(
+                quote_entry[1].get("stock", {}).get("lastTradedPrice", "unavailable")
+            )
+        data_sections = []
+        if fundamentals:
+            data_sections.append("NSE filings and calculated ratios")
+        if provider_lines:
+            data_sections.append("Tickertape quote and metrics")
+        if statement_lines:
+            data_sections.append("Tickertape financial statements")
+        if not bars.empty:
+            data_sections.append("cached daily price history")
+        if event_lines:
+            data_sections.append("NSE announcements")
+        refresh_error = self.fundamentals_errors.get(symbol, "")
+        fundamentals_status = (
+            f"NSE filing refresh issue: {refresh_error}" if refresh_error
+            else "NSE filing snapshot is not cached; use Refresh NSE filings to load it."
+            if not fundamentals else ""
+        )
+        return (
+            f"Selected company: {symbol} — {company['name']} ({company['sector']}). "
+            "When the user asks for this company, summarize the supplied company data first; "
+            "do not claim no company data was provided if any section below contains figures.\n"
+            f"Available research sections: {', '.join(data_sections) or 'No cached numeric research data'}\n"
+            f"Latest cached NSE quote: {latest_quote}; price history source: {source or 'unavailable'}\n"
+            f"Key annual ratios (NSE filings):\n{chr(10).join(ratio_lines) or 'unavailable'}\n"
+            f"Other provider metrics:\n{chr(10).join(provider_lines) or 'unavailable'}\n"
+            f"Tickertape statements (reported values; not independently verified):\n"
+            f"{chr(10).join(statement_lines) or 'not loaded'}\n"
+            f"Latest NSE announcements:\n{chr(10).join(event_lines) or 'not loaded'}\n"
+            f"Recent daily price rows (CSV):\n{recent_prices}\n"
+            f"Data status: {fundamentals_status or 'Use only these cached/provider values; report missing values explicitly.'}"
+        )
+
+    def open_ai_research_chat(self) -> None:
+        providers = ["Gemini (free tier)", "Ollama (local)", "OpenAI-compatible"]
+        configured_provider = os.environ.get("AIVA_AI_PROVIDER", "Gemini (free tier)")
+        provider, accepted = QInputDialog.getItem(
+            self, "AI research provider", "Choose an AI chat provider:",
+            providers, max(0, providers.index(configured_provider) if configured_provider in providers else 0), False,
+        )
+        if not accepted:
+            return
+
+        if provider == "Gemini (free tier)":
+            provider_key = "gemini"
+            endpoint = "https://generativelanguage.googleapis.com/v1beta"
+            model = os.environ.get("AIVA_GEMINI_MODEL", "gemini-2.0-flash").strip()
+            api_key = os.environ.get("AIVA_GEMINI_API_KEY", "").strip()
+            if not api_key:
+                api_key, accepted = QInputDialog.getText(
+                    self, "Gemini API key",
+                    "Enter your Gemini API key (kept in memory for this session only):",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not accepted or not api_key.strip():
+                    return
+                api_key = api_key.strip()
+            provider_label = "Google Gemini (remote; check current free-tier limits)"
+        elif provider == "Ollama (local)":
+            provider_key = "ollama"
+            endpoint = os.environ.get("AIVA_OLLAMA_URL", "http://localhost:11434/api/chat").strip()
+            model = os.environ.get("AIVA_OLLAMA_MODEL", "llama3.2").strip()
+            api_key = ""
+            provider_label = f"Ollama at {endpoint} (local; prompts stay on this device if Ollama is local)"
+        else:
+            provider_key = "openai-compatible"
+            endpoint = os.environ.get("AIVA_AI_API_URL", "https://api.openai.com/v1/chat/completions").strip()
+            model = os.environ.get("AIVA_AI_MODEL", "gpt-4o-mini").strip()
+            api_key = self.ai_api_key
+            if not api_key:
+                api_key, accepted = QInputDialog.getText(
+                    self, "AI provider API key",
+                    "Enter an OpenAI-compatible API key (kept in memory for this session only):",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not accepted or not api_key.strip():
+                    return
+                api_key = api_key.strip()
+                self.ai_api_key = api_key
+            provider_label = f"OpenAI-compatible remote provider: {endpoint}"
+
+        if provider_key != "ollama" and provider_key not in self.ai_data_sharing_confirmed:
+            answer = QMessageBox.question(
+                self,
+                "AI research data sharing",
+                "Your question and selected-company cached quote, ratios, Tickertape financial statements and metrics, "
+                "announcements, and recent prices "
+                f"will be sent to {provider_label}. The provider may process/store requests and free tiers "
+                "may have usage limits. AIVA does not save your API key or chat transcript. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            self.ai_data_sharing_confirmed.add(provider_key)
+        elif provider_key == "ollama":
+            answer = QMessageBox.question(
+                self,
+                "Local AI research chat",
+                f"AIVA will send your question and selected-company cached research, including any loaded Tickertape statements, to {endpoint}. "
+                "Confirm this is your own trusted local Ollama service; AIVA cannot verify where a custom server forwards data.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        dialog = AIChatDialog(
+            self, provider_key, api_key, endpoint, model,
+            self._ai_research_context(self.current_symbol),
+        )
+        dialog.exec()
+
+    def export_research_pdf(self) -> None:
+        symbol = self._selected_symbol()
+        company = self.company_by_symbol[symbol]
+        bars, source = self.store.load_bars(symbol)
+        quote_entry = self.store.load_live_quote(symbol)
+        fundamentals_entry = self.store.load_fundamentals(symbol)
+        fundamentals = fundamentals_entry[1] if fundamentals_entry else None
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export research PDF",
+            f"{symbol.lower()}-aiva-research.pdf",
+            "PDF files (*.pdf)",
+        )
+        if not path:
+            return
+        try:
+            latest_price = None
+            if quote_entry:
+                latest_price = quote_entry[1].get("stock", {}).get("lastTradedPrice")
+            if latest_price is None and not bars.empty:
+                latest_price = float(bars.iloc[-1]["Close"])
+            analysis = analyze_bars(bars) if not bars.empty else None
+            technical_rows = ""
+            if analysis:
+                metrics = analysis.metrics
+                technical_rows = "".join(
+                    f"<tr><td>{html.escape(label)}</td><td>{html.escape(value)}</td></tr>"
+                    for label, value in (
+                        ("Close", f"₹{metrics['close']:,.2f}" if metrics["close"] is not None else "Unavailable"),
+                        ("Momentum score", f"{analysis.score:.0f}/100" if analysis.score is not None else "Not scoreable"),
+                        ("RSI 14", f"{metrics['rsi14']:.2f}" if metrics["rsi14"] is not None else "Unavailable"),
+                        ("MACD", f"{metrics['macd']:.4f}" if metrics["macd"] is not None else "Unavailable"),
+                        ("ATR 14", f"₹{metrics['atr14']:,.2f}" if metrics["atr14"] is not None else "Unavailable"),
+                        ("Volatility 60D", f"{metrics['volatility60_pct']:.2f}%" if metrics["volatility60_pct"] is not None else "Unavailable"),
+                        ("Maximum drawdown", f"{metrics['max_drawdown252_pct']:.2f}%" if metrics["max_drawdown252_pct"] is not None else "Unavailable"),
+                        ("SMA 50", f"₹{metrics['sma50']:,.2f}" if metrics["sma50"] is not None else "Unavailable"),
+                        ("SMA 200", f"₹{metrics['sma200']:,.2f}" if metrics["sma200"] is not None else "Unavailable"),
+                        ("52-week low", f"₹{metrics['low52w']:,.2f}" if metrics["low52w"] is not None else "Unavailable"),
+                        ("52-week high", f"₹{metrics['high52w']:,.2f}" if metrics["high52w"] is not None else "Unavailable"),
+                    )
+                )
+            ratio_comparison = calculate_key_financial_ratios(fundamentals)
+            ratio_rows = []
+            for ratio in ratio_comparison["rows"]:
+                suffix = "%" if ratio["unit"] == "percent" else "x"
+                current = ratio["current"]
+                previous = ratio["previous"]
+                current_text = self._format(current, suffix=suffix)
+                previous_text = self._format(previous, suffix=suffix)
+                if current is None or previous is None:
+                    change_text = "—"
+                else:
+                    change_suffix = " pp" if ratio["unit"] == "percent" else "x"
+                    change_text = f"{float(current) - float(previous):+.2f}{change_suffix}"
+                ratio_rows.append(
+                    "<tr>"
+                    f"<td>{html.escape(str(ratio['name']))}</td>"
+                    f"<td>{html.escape(str(ratio['definition']))}</td>"
+                    f"<td>{html.escape(current_text)}</td>"
+                    f"<td>{html.escape(previous_text)}</td>"
+                    f"<td>{html.escape(change_text)}</td></tr>"
+                )
+            ratio_table = "".join(ratio_rows) or '<tr><td colspan="5">No ratio definitions available.</td></tr>'
+
+            announcements = self.company_events.get(symbol, [])[:5]
+            announcement_rows = []
+            for event in announcements:
+                date_text = html.escape(str(event.get("date", "Date unavailable")))
+                headline = html.escape(str(event.get("headline", "")))
+                url = str(event.get("url", "")).strip()
+                if url:
+                    safe_url = html.escape(url, quote=True)
+                    headline = f'<a href="{safe_url}">{headline}</a>'
+                announcement_rows.append(f"<tr><td>{date_text}</td><td>{headline}</td></tr>")
+            event_status = self.company_event_errors.get(
+                symbol, "NSE announcements are not loaded in this session."
+            )
+            announcement_table = "".join(announcement_rows) or (
+                f'<tr><td colspan="2">{html.escape(event_status)}</td></tr>'
+            )
+
+            dividend_rows = []
+            actions = fundamentals.get("corporate_actions", []) if fundamentals else []
+            dividend_actions = []
+            for action in actions:
+                if not isinstance(action, dict):
+                    continue
+                description = str(
+                    action.get("purpose") or action.get("subject") or action.get("actionType") or ""
+                ).strip()
+                action_type = str(action.get("actionType", "")).strip()
+                if "dividend" in (description + " " + action_type).casefold():
+                    dividend_actions.append((action, description))
+            dividend_actions.sort(
+                key=lambda item: str(item[0].get("exDate") or item[0].get("ex_date") or ""),
+                reverse=True,
+            )
+            for action, description in dividend_actions[:10]:
+                event_date = str(
+                    action.get("exDate") or action.get("ex_date") or action.get("recordDate")
+                    or action.get("record_date") or "Date unavailable"
+                )
+                action_type = str(action.get("actionType", "")).strip()
+                dividend_rows.append(
+                    f"<tr><td>{html.escape(event_date)}</td>"
+                    f"<td>{html.escape(action_type or 'Dividend')}</td>"
+                    f"<td>{html.escape(description or 'Dividend')}</td></tr>"
+                )
+            dividend_table = "".join(dividend_rows) or (
+                '<tr><td colspan="3">No dividend corporate actions were available in the cached NSE filing snapshot.</td></tr>'
+            )
+
+            price_rows = []
+            for row in bars.itertuples(index=False):
+                date_text = html.escape(pd.to_datetime(row.Date).strftime("%Y-%m-%d"))
+                price_rows.append(
+                    f"<tr><td>{date_text}</td><td>{float(row.Open):.4f}</td>"
+                    f"<td>{float(row.High):.4f}</td><td>{float(row.Low):.4f}</td>"
+                    f"<td>{float(row.Close):.4f}</td><td>{float(row.Volume):.2f}</td></tr>"
+                )
+            price_table = "".join(price_rows) or (
+                '<tr><td colspan="6">No cached daily OHLCV history is available.</td></tr>'
+            )
+
+            watchlist = ", ".join(self.store.load_watchlist()) or "None"
+            portfolios = []
+            for portfolio in self.store.load_portfolios():
+                holdings = self.store.load_holdings(int(portfolio["id"]))
+                holding_text = ", ".join(
+                    f"{holding['symbol']} {holding['quantity']:.4f}@₹{holding['average_cost']:.2f}"
+                    for holding in holdings
+                ) or "No holdings"
+                portfolios.append(f"{html.escape(portfolio['name'])}: {html.escape(holding_text)}")
+            snapshot_status = (
+                f"Cached at {html.escape(str(fundamentals_entry[0]))}"
+                if fundamentals_entry else "No cached NSE filing snapshot"
+            )
+            csv_path = Path(path).with_suffix(".csv")
+            if not bars.empty:
+                csv_output = bars.copy()
+                csv_output.insert(0, "Symbol", symbol)
+                csv_output["Source"] = source or "Unavailable"
+                csv_output.to_csv(csv_path, index=False, float_format="%.8f")
+
+            html_content = f"""
+            <html><head><meta charset="utf-8"><style>
+            body {{ font-family: sans-serif; color: #172033; }}
+            table {{ border-collapse: collapse; width: 100%; font-size: 8pt; }}
+            th, td {{ border: 1px solid #9aa8b8; padding: 3px 5px; }}
+            th {{ background: #e7edf4; }}
+            thead {{ display: table-header-group; }}
+            .prices {{ font-family: monospace; font-size: 7pt; }}
+            </style></head><body>
+            <h1>AIVA Research Report</h1>
+            <h2>{html.escape(symbol)} · {html.escape(company['name'])}</h2>
+            <p><b>Sector:</b> {html.escape(company['sector'])}<br>
+            <b>Latest available price:</b> {('₹{:,.2f}'.format(float(latest_price)) if latest_price is not None else 'Unavailable')}<br>
+            <b>Market data source:</b> {html.escape(source or 'Unavailable')}<br>
+            <b>Financial filing snapshot:</b> {snapshot_status}</p>
+            <h3>Technical analysis</h3>
+            <table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>{technical_rows or '<tr><td colspan="2">No cached history for analysis.</td></tr>'}</tbody></table>
+            <h3>Key financial ratios · {html.escape(str(ratio_comparison['current_period'] or 'Latest FY'))} vs {html.escape(str(ratio_comparison['previous_period'] or 'Previous FY'))}</h3>
+            <table><thead><tr><th>Ratio</th><th>Definition</th><th>Latest</th><th>Previous</th><th>Change</th></tr></thead><tbody>{ratio_table}</tbody></table>
+            <h3>Latest NSE announcements and events</h3>
+            <table><thead><tr><th>Date</th><th>Disclosure</th></tr></thead><tbody>{announcement_table}</tbody></table>
+            <h3>NSE dividend corporate actions</h3>
+            <table><thead><tr><th>Ex/record date</th><th>Type</th><th>Details as reported</th></tr></thead><tbody>{dividend_table}</tbody></table>
+            <h3>Historical prices · CSV columns</h3>
+            <p>Date, Open, High, Low, Close, Volume. {len(bars)} rows; values are the cached daily OHLCV data. A companion CSV is saved beside this PDF as {html.escape(csv_path.name) if not bars.empty else 'not available'}.</p>
+            <table class="prices"><thead><tr><th>Date</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume</th></tr></thead><tbody>{price_table}</tbody></table>
+            <h3>Watchlist</h3><p>{html.escape(watchlist)}</p>
+            <h3>Portfolios</h3><p>{'<br>'.join(portfolios) if portfolios else 'No portfolios created'}</p>
+            <p><b>Educational disclaimer:</b> {html.escape(DISCLAIMER)} This report is not investment advice.</p>
+            </body></html>
+            """
+            printer = QPrinter(QPrinter.PrinterMode.ScreenResolution)
+            printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+            printer.setOutputFileName(path)
+            document = QTextDocument()
+            document.setHtml(html_content)
+            document.print_(printer)
+            exported_files = f"Research report saved to:\n{path}"
+            if not bars.empty:
+                exported_files += f"\nHistorical price CSV saved to:\n{csv_path}"
+            QMessageBox.information(self, "PDF exported", exported_files)
+        except (OSError, RuntimeError, ValueError) as error:
+            QMessageBox.critical(self, "PDF export failed", str(error))
+
     def import_csv(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Import daily OHLCV CSV", "", "CSV files (*.csv)")
         if not path:
@@ -2490,11 +3329,10 @@ class MainWindow(QMainWindow):
         if worker and worker.isRunning():
             return
 
-        button = (
-            self.screener_connect_button
-            if provider == "screener"
-            else self.tickertape_connect_button
-        )
+        if provider != "tickertape":
+            self.provider_status.setText(f"{provider.title()} connection is not available in this interface.")
+            return
+        button = self.tickertape_connect_button
         button.setEnabled(False)
         self.provider_status.setText(
             f"Connecting to {provider.title()}…"
@@ -2573,12 +3411,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self.research_provider_workers.get(provider) is worker:
             self.research_provider_workers.pop(provider, None)
-        button = (
-            self.screener_connect_button
-            if provider == "screener"
-            else self.tickertape_connect_button
-        )
-        button.setEnabled(provider in self.oauth_clients)
+        if provider == "tickertape":
+            self.tickertape_connect_button.setEnabled(provider in self.oauth_clients)
         worker.deleteLater()
 
     def start_discovery(self) -> None:
@@ -2837,8 +3671,19 @@ class MainWindow(QMainWindow):
             self.refresh()
         self.connection_status.setText(f"NSE quote updated for {symbol}")
 
+    def _ai_chat_worker_finished(self, worker: AIChatWorker) -> None:
+        if worker in self.ai_chat_workers:
+            self.ai_chat_workers.remove(worker)
+
     def closeEvent(self, event) -> None:
         self.search_timer.stop()
+        for worker in self.ai_chat_workers:
+            worker.wait(2000)
+        if any(worker.isRunning() for worker in self.ai_chat_workers):
+            self.connection_status.setText("Waiting for the AI provider request to finish before closing…")
+            event.ignore()
+            QTimer.singleShot(250, self.close)
+            return
         for worker in self.search_workers:
             worker.wait(2000)
         for worker in self.company_event_workers.values():

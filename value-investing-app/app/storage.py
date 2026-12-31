@@ -55,6 +55,32 @@ class Store:
                     fetched_at TEXT NOT NULL,
                     payload_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS watchlist (
+                    symbol TEXT PRIMARY KEY,
+                    added_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS stock_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    threshold REAL NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    last_triggered_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS portfolios (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS portfolio_holdings (
+                    portfolio_id INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    average_cost REAL NOT NULL,
+                    PRIMARY KEY (portfolio_id, symbol),
+                    FOREIGN KEY (portfolio_id) REFERENCES portfolios(id) ON DELETE CASCADE
+                );
                 """
             )
 
@@ -166,6 +192,95 @@ class Store:
                 (symbol,),
             ).fetchone()
         return None if row is None else (str(row[0]), json.loads(row[1]))
+
+    def load_watchlist(self) -> list[str]:
+        with self.connect() as db:
+            rows = db.execute("SELECT symbol FROM watchlist ORDER BY added_at, symbol").fetchall()
+        return [str(row[0]) for row in rows]
+
+    def set_watchlist(self, symbols: list[str]) -> None:
+        unique = list(dict.fromkeys(str(symbol).upper() for symbol in symbols))[:5]
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as db:
+            db.execute("DELETE FROM watchlist")
+            db.executemany(
+                "INSERT INTO watchlist (symbol, added_at) VALUES (?, ?)",
+                [(symbol, now) for symbol in unique],
+            )
+
+    def save_alert(self, symbol: str, direction: str, threshold: float) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO stock_alerts
+                   (symbol, direction, threshold, enabled, created_at)
+                   VALUES (?, ?, ?, 1, ?)""",
+                (symbol.upper(), direction, float(threshold), now),
+            )
+
+    def load_alerts(self, symbol: str | None = None) -> list[dict]:
+        with self.connect() as db:
+            if symbol:
+                rows = db.execute(
+                    "SELECT id, symbol, direction, threshold, enabled, created_at, last_triggered_at FROM stock_alerts WHERE symbol=? ORDER BY id",
+                    (symbol.upper(),),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT id, symbol, direction, threshold, enabled, created_at, last_triggered_at FROM stock_alerts ORDER BY id"
+                ).fetchall()
+        return [
+            {"id": row[0], "symbol": row[1], "direction": row[2], "threshold": row[3], "enabled": bool(row[4]), "created_at": row[5], "last_triggered_at": row[6]}
+            for row in rows
+        ]
+
+    def delete_alert(self, alert_id: int) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM stock_alerts WHERE id=?", (alert_id,))
+
+    def trigger_alert(self, alert_id: int) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE stock_alerts SET last_triggered_at=? WHERE id=?",
+                (datetime.now(timezone.utc).isoformat(), alert_id),
+            )
+
+    def create_portfolio(self, name: str) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as db:
+            cursor = db.execute("INSERT OR IGNORE INTO portfolios (name, created_at) VALUES (?, ?)", (name.strip(), now))
+            row = db.execute("SELECT id FROM portfolios WHERE name=?", (name.strip(),)).fetchone()
+            if row is None:
+                raise ValueError("Portfolio name could not be created.")
+            return int(row[0])
+
+    def load_portfolios(self) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT id, name, created_at FROM portfolios ORDER BY name").fetchall()
+        return [{"id": row[0], "name": row[1], "created_at": row[2]} for row in rows]
+
+    def save_holding(self, portfolio_id: int, symbol: str, quantity: float, average_cost: float) -> None:
+        if quantity <= 0 or average_cost < 0:
+            raise ValueError("Quantity must be positive and average cost cannot be negative.")
+        with self.connect() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO portfolio_holdings
+                   (portfolio_id, symbol, quantity, average_cost)
+                   VALUES (?, ?, ?, ?)""",
+                (portfolio_id, symbol.upper(), float(quantity), float(average_cost)),
+            )
+
+    def remove_holding(self, portfolio_id: int, symbol: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM portfolio_holdings WHERE portfolio_id=? AND symbol=?", (portfolio_id, symbol.upper()))
+
+    def load_holdings(self, portfolio_id: int) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT symbol, quantity, average_cost FROM portfolio_holdings WHERE portfolio_id=? ORDER BY symbol",
+                (portfolio_id,),
+            ).fetchall()
+        return [{"symbol": row[0], "quantity": row[1], "average_cost": row[2]} for row in rows]
 
     def fundamentals_are_fresh(
         self, symbol: str, ttl: timedelta, now: datetime | None = None
